@@ -1,13 +1,26 @@
+// Blue Noise Detector firmware v0.1.0 | Seeed XIAO nRF52840 Sense
 #include <Wire.h>
 #include <LSM6DS3.h>
 #include <PDM.h>
 #include <math.h>
 #include <ArduinoBLE.h>
+#include "AudioFFT.h"
 
 // Nordic UART TX plus a USB serial switch (0 = off, 1 = on).
 BLEService uartService("6e400001-b5a3-f393-e0a9-e50e24dcca9e");
 BLECharacteristic tx("6e400003-b5a3-f393-e0a9-e50e24dcca9e", BLENotify, 160);
 BLEByteCharacteristic serialControl("f6c6e401-9285-42e4-b747-26a717d30e11", BLERead | BLEWrite);
+BLEByteCharacteristic domain("f6c6e402-9285-42e4-b747-26a717d30e11", BLERead | BLEWrite);
+volatile bool frequencyMode = false;
+static int16_t audio[AudioFFT::N];
+volatile int filled = 0;
+static uint8_t spectrum[AudioFFT::bins];
+int nextBin = AudioFFT::bins;
+uint8_t frameId = 0;
+// Pace notifications across BLE connection events instead of flooding Windows.
+constexpr uint32_t notifySpacing = 60;
+uint32_t lastNotification = 0;
+bool announceDomain = false;
 bool bleReady, serialOpen;
 bool serialEnabled = true;
 
@@ -68,8 +81,10 @@ bool startBLE() {
   BLE.setAdvertisedService(uartService);
   uartService.addCharacteristic(tx);
   uartService.addCharacteristic(serialControl);
+  uartService.addCharacteristic(domain);
   BLE.addService(uartService);
   serialControl.writeValue((byte)serialEnabled);
+  domain.writeValue((byte)0);
   return BLE.advertise();
 }
 
@@ -88,12 +103,13 @@ const float calibrationDb = 115.2f;
 
 // Approximate A weighting at 16 kHz, bilinear transform, unity at 1 kHz.
 // Preserve the six section states across callbacks and reporting windows.
+float state[6] = {};
 float weightA(float x) {
   static const float poles[] = {
     0.99194338f, 0.99194338f, 0.95860000f, 0.74690964f,
     -0.41078191f, -0.41078191f
   };
-  static float state[6] = {};
+
   for (int i = 0; i < 6; ++i) {
     float y = x + state[i];
     state[i] = poles[i] * y + (i < 4 ? -x : x);
@@ -110,6 +126,17 @@ void onPDMdata() {
     const int capacity = sizeof(pcm);
     int bytes = PDM.read(pcm, available < capacity ? available : capacity);
     if (bytes <= 0) break;
+    if (frequencyMode) {
+      int pos = filled;
+      int n = bytes / 2;
+      if (n > AudioFFT::N-pos) n = AudioFFT::N-pos;
+      if (n) {
+        memcpy(audio+pos,pcm,n*sizeof(int16_t));
+        __DMB();
+        filled = pos+n;
+      }
+      continue;
+    }
     uint64_t energy = 0;
     float weightedEnergy = 0;
     uint32_t maximum = 0;
@@ -192,6 +219,61 @@ void report(uint32_t now) {
   }
 }
 
+void selectDomain(bool fft) {
+  if (frequencyMode != fft || !micReady) {
+    PDM.end();
+    frequencyMode = fft;
+    filled = 0;
+    nextBin = AudioFFT::bins;
+    sampleCount = peak = 0;
+    sumSquares = 0;
+    weightedSquares = 0;
+    memset(state,0,sizeof(state));
+    // Seeeduino mbed 2.9.3 sets Ratio80 for 16 kHz but leaves it unchanged at 41667.
+    if (fft) NRF_PDM->RATIO = PDM_RATIO_RATIO_Ratio64 << PDM_RATIO_RATIO_Pos;
+    micReady = PDM.begin(1,fft ? 41667 : 16000);
+    if (fft && !micReady) {
+      frequencyMode = false;
+      micReady = PDM.begin(1,16000);
+    }
+    serialOpen = false;
+  }
+  domain.writeValue((byte)frequencyMode);
+  announceDomain = true;
+}
+
+void sendSpectrum() {
+  using namespace AudioFFT;
+  if (nextBin==bins && filled==N) {
+    __DMB();
+    transform(audio,spectrum);
+    filled=0;
+    ++frameId;
+    nextBin=0;
+    if (serialEnabled && Serial) {
+      Serial.print("FFT,");
+      Serial.print(millis());
+      for (int k=0;k<bins;++k) {
+        Serial.print(',');
+        Serial.print(-0.5f*spectrum[k],1);
+      }
+      Serial.println();
+    }
+  }
+  if (nextBin==bins) return;
+  if (millis()-lastNotification < notifySpacing) return;
+  // Each ATT notification is independently labelled, even at the 23-byte MTU.
+  uint8_t packet[160]={0xfe,frameId,uint8_t(nextBin),uint8_t(nextBin>>8)};
+  int n=bins-nextBin;
+  if (n>156) n=156;
+  memcpy(packet+4,spectrum+nextBin,n);
+  int sent=tx.subscribed() ? tx.writeValue(packet,n+4) : 0;
+  lastNotification = millis();
+  if (sent>4 && sent<=n+4) nextBin+=sent-4;
+  else nextBin=bins;
+
+}
+
 void setup() {
   initStatusLed();
   Serial.begin(115200);
@@ -210,20 +292,32 @@ void loop() {
     // ArduinoBLE connected() also polls HCI for incoming events.
     const bool connected = BLE.connected();
     updateStatusLed(millis(), connected);
+    if (domain.written()) selectDomain(connected && domain.value()==1);
+    if (!connected && frequencyMode) selectDomain(false);
     if (serialControl.written()) {
       byte value = serialControl.value();
       if (value <= 1) serialEnabled = value != 0;
       else serialControl.writeValue((byte)serialEnabled);
     }
   }
+  if (announceDomain) {
+    if (millis()-lastNotification < notifySpacing) { delay(1); return; }
+    if (tx.subscribed()) tx.writeValue(frequencyMode ? "#FFT" : "#TIME");
+    lastNotification = millis();
+    announceDomain = false;
+    lastReport = lastNotification;
+    return;
+  }
   bool openNow = serialEnabled && bool(Serial);
   if (openNow && !serialOpen) {
     if (!imuReady) Serial.println("# IMU initialization failed");
     if (!micReady) Serial.println("# PDM initialization failed");
     if (!bleReady) Serial.println("# BLE initialization failed");
-    Serial.println("ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,mic_rms,mic_peak,mic_dBFS,mic_A_dBFS,mic_dBA");
+    if (frequencyMode) Serial.println("# FFT,ms,1574 dBFS values (last=16000 Hz); Fs=41666.667 N=4096");
+    else Serial.println("ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,mic_rms,mic_peak,mic_dBFS,mic_A_dBFS,mic_dBA");
   }
   serialOpen = openNow;
+  if (frequencyMode) { sendSpectrum(); delay(1); return; }
   // Cooperative tasks run independently of the microphone interrupt.
   uint32_t now = millis();
   if (imuReady && now - lastImu >= imuPeriodMs) {
